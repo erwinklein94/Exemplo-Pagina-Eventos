@@ -39,7 +39,7 @@ function readArtifact(path) {
   return readFileSync(path, 'utf8');
 }
 
-function inspectHtml(html, isRoot) {
+function inspectHtml(html, isRoot, verifyLocalFiles = true) {
   assert(html.includes('lang="pt-BR"'), 'Incorrect page language');
   assert(html.includes('PULSO 2026'), 'Site title missing');
   assert(
@@ -90,7 +90,8 @@ function inspectHtml(html, isRoot) {
       file.startsWith(`${output}${sep}`),
       'Asset is outside the export directory',
     );
-    assert(existsSync(file), `HTML points to a missing asset: ${value}`);
+    if (verifyLocalFiles)
+      assert(existsSync(file), `HTML points to a missing asset: ${value}`);
     assets.add(value);
   }
   return assets;
@@ -143,8 +144,12 @@ if (dist || live) {
     const page = await fetch(`${site}?validation=${Date.now()}`);
     assert.equal(page.status, 200, 'Published page is unavailable');
     const liveHtml = await page.text();
-    inspectHtml(liveHtml, true);
-    for (const asset of assets) {
+    // Linux and Windows builds can produce different chunk hashes. Follow the
+    // published HTML and its actual imports rather than local bundle names.
+    const liveAssets = inspectHtml(liveHtml, true, false);
+    for (const asset of expectedAssets)
+      if (!asset.startsWith('.')) liveAssets.add(`${prefix}${asset}`);
+    for (const asset of liveAssets) {
       const response = await fetch(`${origin}${asset}`);
       assert.equal(
         response.status,
@@ -161,10 +166,23 @@ if (dist || live) {
         );
       if (asset.endsWith('.webp') || asset.endsWith('.png'))
         assert(mime.startsWith('image/'), `Invalid image MIME type: ${asset}`);
-      await response.arrayBuffer();
+      if (/\.(?:css|js)$/.test(asset)) {
+        const content = await response.text();
+        const references = content.matchAll(
+          /["']((?:\.{1,2}\/|\/Exemplo-Pagina-Eventos\/|_next\/)[^"'\s]+?\.(?:js|css))["']/g,
+        );
+        for (const match of references) {
+          const url = new URL(
+            match[1],
+            match[1].startsWith('_next/') ? site : `${origin}${asset}`,
+          );
+          assert(url.origin === origin && url.pathname.startsWith(prefix), 'Unexpected asset origin');
+          liveAssets.add(url.pathname);
+        }
+      } else await response.arrayBuffer();
     }
     console.log(
-      `Published page and ${assets.size} CSS/JS/image/calendar assets verified (HTTP 200).`,
+      `Published page and ${liveAssets.size} CSS/JS/image/calendar assets verified (HTTP 200).`,
     );
   } else
     console.log(
